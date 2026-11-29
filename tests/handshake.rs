@@ -824,3 +824,41 @@ fn test_stateless_resets_close_the_connection() {
         assert_eq!(close.reason, b"stateless reset");
     }
 }
+
+#[test]
+fn test_keep_alive_outlasts_the_idle_timeout() {
+    let (client_tls, server_tls) = tls();
+    // The client keeps alive; the server does not.
+    let client = Config {
+        keep_alive: Some(Duration::from_secs(10)),
+        ..Config::default()
+    };
+    let mut p = Pair::configured(&client_tls, &server_tls, client, Config::default());
+    echo(&mut p, 1_000, &mut |_| true);
+    let start = p.now;
+    // Two minutes of quiet, four times the 30-second idle timeout.
+    while p.now < start + Duration::from_secs(120) {
+        let before = p.now;
+        p.run(20, &mut |_| true);
+        if p.now == before {
+            p.now += Duration::from_secs(1);
+            p.client.handle_timeout(p.now);
+            p.server.handle_timeout(p.now);
+        }
+        assert!(
+            p.client.is_established() && p.server.is_established(),
+            "{:?} {:?}",
+            p.client.close_reason(),
+            p.server.close_reason()
+        );
+    }
+    // Without it, the same quiet ends the connection.
+    let mut p = Pair::new();
+    echo(&mut p, 1_000, &mut |_| true);
+    let start = p.now;
+    while p.now < start + Duration::from_secs(120) && !p.client.is_closed() {
+        p.now += Duration::from_secs(1);
+        p.client.handle_timeout(p.now);
+    }
+    assert_eq!(p.client.close_reason().unwrap().reason, b"idle timeout");
+}

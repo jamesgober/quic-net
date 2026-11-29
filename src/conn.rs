@@ -81,6 +81,13 @@ pub struct Config {
     /// AES-GCM). A smaller number rotates keys more often, at the cost of
     /// one key derivation per update.
     pub key_update_interval: Option<u64>,
+    /// Sends a PING when nothing ack-eliciting was sent for this long, once
+    /// the handshake is complete, so the peer's idle timer and any NAT
+    /// mapping on the path stay alive (RFC 9000 section 10.1.2). `None` (the
+    /// default) sends none. Behind a NAT, a value under its UDP mapping
+    /// timeout (often 30 seconds) keeps a quiet client reachable; each PING
+    /// costs one small datagram and its acknowledgement.
+    pub keep_alive: Option<Duration>,
 }
 
 impl Default for Config {
@@ -104,6 +111,7 @@ impl Default for Config {
             reset_key: None,
             pacing: true,
             key_update_interval: None,
+            keep_alive: None,
         }
     }
 }
@@ -506,6 +514,8 @@ pub struct Connection {
     close: Option<Close>,
     close_pending: bool,
     handshake_done_pending: bool,
+    /// A keep-alive PING is due.
+    ping_pending: bool,
     confirmed: bool,
     /// The server acknowledged a Handshake packet of the client: its
     /// address is proved, and the client's anti-deadlock probes stop.
@@ -771,6 +781,7 @@ impl Connection {
             close: None,
             close_pending: false,
             handshake_done_pending: false,
+            ping_pending: false,
             confirmed: false,
             handshake_acked: false,
             connected_sent: false,
@@ -1444,10 +1455,12 @@ impl Connection {
                 fin,
             } => {
                 let id = self.peer_stream(stream_id, true)?;
-                let st = self
-                    .streams
-                    .get_mut(&id)
-                    .ok_or(TransportErrorCode::STREAM_STATE_ERROR)?;
+                // A stream already finished and forgotten: this is a late
+                // copy (a retransmission or a duplicate), ignored (RFC
+                // 9000 section 3).
+                let Some(st) = self.streams.get_mut(&id) else {
+                    return Ok(());
+                };
                 let recv = st
                     .recv
                     .as_mut()
@@ -1465,10 +1478,12 @@ impl Connection {
                 final_size,
             } => {
                 let id = self.peer_stream(stream_id, true)?;
-                let st = self
-                    .streams
-                    .get_mut(&id)
-                    .ok_or(TransportErrorCode::STREAM_STATE_ERROR)?;
+                // A stream already finished and forgotten: this is a late
+                // copy (a retransmission or a duplicate), ignored (RFC
+                // 9000 section 3).
+                let Some(st) = self.streams.get_mut(&id) else {
+                    return Ok(());
+                };
                 let recv = st
                     .recv
                     .as_mut()
@@ -1486,10 +1501,12 @@ impl Connection {
                 error_code,
             } => {
                 let id = self.peer_stream(stream_id, false)?;
-                let st = self
-                    .streams
-                    .get_mut(&id)
-                    .ok_or(TransportErrorCode::STREAM_STATE_ERROR)?;
+                // A stream already finished and forgotten: this is a late
+                // copy (a retransmission or a duplicate), ignored (RFC
+                // 9000 section 3).
+                let Some(st) = self.streams.get_mut(&id) else {
+                    return Ok(());
+                };
                 let send = st
                     .send
                     .as_mut()
@@ -1956,15 +1973,56 @@ impl Connection {
                 t = Some(t.map_or(x, |t: Instant| t.min(x)));
             }
         };
-        earliest(self.loss_or_pto().map(|(at, _, _)| at));
+        earliest(self.path.deadline);
+        // At the amplification limit nothing can be sent until the peer
+        // sends more, so the timers that only lead to sending wait (RFC
+        // 9002 section 6.2.2.1); reported, they would stay in the past and
+        // a driver would spin. Loss timers still count: they only mark
+        // packets lost.
+        let loss = self.loss_or_pto();
+        if self.amplification_blocked() {
+            earliest(loss.filter(|(_, _, is_loss)| *is_loss).map(|(at, _, _)| at));
+            return t;
+        }
+        earliest(loss.map(|(at, _, _)| at));
         earliest(self.ack_deadline());
         earliest(self.next_send);
-        earliest(self.path.deadline);
-        // The challenge's resend timer counts only while it is outstanding.
-        if self.path.challenge.is_some() {
+        if !self.ping_pending {
+            earliest(self.keep_alive_at());
+        }
+        // The challenge's resend timer counts only while it is outstanding
+        // and not already waiting to go.
+        if self.path.challenge.is_some() && !self.path.challenge_pending {
             earliest(self.path.challenge_sent.map(|t| t + self.rtt.pto()));
         }
         t
+    }
+
+    /// Whether the amplification limit leaves no room for even the
+    /// smallest packet on the current path.
+    fn amplification_blocked(&self) -> bool {
+        if self.path.amplification.is_validated() {
+            return false;
+        }
+        let smallest = if self.state == State::Established {
+            1 + self.remote_cid.len() + 4 + TAG_LEN + 8
+        } else {
+            LONG_HEADER_MAX + self.token.len() + 8 + TAG_LEN + 8
+        };
+        self.path.amplification.allowance() < smallest as u64
+    }
+
+    /// When a keep-alive PING is due: the configured interval after the
+    /// last ack-eliciting 1-RTT packet (or the last activity).
+    fn keep_alive_at(&self) -> Option<Instant> {
+        let k = self.config.keep_alive?;
+        if self.state != State::Established {
+            return None;
+        }
+        let last = self.spaces[Level::Data as usize]
+            .last_ack_eliciting
+            .unwrap_or(self.last_activity);
+        Some(last + k)
     }
 
     fn idle_deadline(&self) -> Option<Instant> {
@@ -2070,6 +2128,9 @@ impl Connection {
             // Pacing allows the next packet; poll_transmit sets a new time
             // if it is still held back.
             self.next_send = None;
+        }
+        if self.keep_alive_at().is_some_and(|t| now >= t) {
+            self.ping_pending = true;
         }
         if let Some(t) = self.close_at {
             if now >= t {
@@ -2199,6 +2260,7 @@ impl Connection {
 
     fn data_pending(&self) -> bool {
         self.handshake_done_pending
+            || self.ping_pending
             || self.max_data_pending
             || !self.max_stream_data_pending.is_empty()
             || self.max_streams_pending.iter().any(|p| *p)
@@ -2273,8 +2335,13 @@ impl Connection {
             return false;
         }
         // Congestion control and pacing hold back what would be in flight;
-        // ACKs always go, and so do probes and closes (RFC 9002 section 7.5).
-        let probing = self.state == State::Closing || self.spaces.iter().any(|s| s.probe);
+        // ACKs always go, and so do probes, closes (RFC 9002 section 7.5),
+        // and a path challenge: a new path's validation must not wait for
+        // what was in flight on the old one, which may never be
+        // acknowledged. One challenge goes per probe timeout at most.
+        let probing = self.state == State::Closing
+            || self.spaces.iter().any(|s| s.probe)
+            || (self.path.challenge_pending && self.state == State::Established);
         let mut ack_only = false;
         if !probing {
             let available = usize::try_from(self.cc.available()).unwrap_or(usize::MAX);
@@ -2403,7 +2470,8 @@ impl Connection {
             if level == Level::Data && self.state == State::Established {
                 ack_eliciting |= self.write_data_frames(&mut payload, max_payload, &mut sent);
             }
-            if self.spaces[li].probe && !ack_eliciting {
+            let keep_alive = level == Level::Data && self.ping_pending;
+            if (self.spaces[li].probe || keep_alive) && !ack_eliciting {
                 payload.push(0x01); // PING
                 ack_eliciting = true;
             }
@@ -2466,6 +2534,10 @@ impl Connection {
         if ack_eliciting {
             s.last_ack_eliciting = Some(now);
             s.probe = false;
+            if level == Level::Data {
+                // Any ack-eliciting packet keeps the connection alive.
+                self.ping_pending = false;
+            }
         }
         if level == Level::Data {
             if let Some(u) = self.usage.as_mut() {

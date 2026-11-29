@@ -93,6 +93,15 @@ chacha20poly1305 = "0.10.1"
 name = "codec"
 harness = false
 
+[[bench]]
+name = "connection"
+harness = false
+required-features = ["tls"]
+
+[[example]]
+name = "soak"
+required-features = ["tls"]
+
 
 # RELEASE PROFILE
 # #################################

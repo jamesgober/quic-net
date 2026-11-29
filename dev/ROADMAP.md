@@ -59,6 +59,9 @@
 - [x] The confidentiality limit enforced: it was counted but not acted on since 0.5 (D-040).
 - [x] `write_stateless_reset`; short stateless resets recognised (D-044).
 - [x] Tests: updates both ways, updates under load with loss, a packet from the previous phase, resets of 21 and 64 bytes.
+- [x] `Config::keep_alive` (D-047).
+- [x] A soak and benchmark harness: a simulated network for many connections (delay, jitter, loss, duplication, a bottleneck queue, NAT rebinding), short runs as tests, long runs as `examples/soak.rs` with the heap reported, and `benches/connection.rs` (D-048).
+- [x] Fixed, found by the soak: late frames for a forgotten stream closed the connection (D-045); a path challenge behind a full window, and an ACK or probe at the amplification limit, left a past timer, so a driver would spin (D-046, D-049).
 - Moved to 0.10, with the reason in PLAN D-040: 0-RTT, the server's preferred address, the h3 stream calls, and the dynamic QPACK encoder.
 
 ## v0.10.0 - 0-RTT
@@ -66,7 +69,7 @@
 - [ ] The server's preferred address.
 - [ ] For the h3 engine (`H3.md` section 5): `Event::StreamWritable`, send order or urgency per stream, and reading stream data without copying (D-032).
 - [ ] QPACK: an encoder that uses the dynamic table within the peer's limits (D-036).
-- [ ] A soak and benchmark harness: many connections over a simulated network with delay, loss, and reordering, run for hours, with throughput and per-packet cost measured.
+- [ ] Soak runs of hours on Linux, recorded in the release notes, once a long-running machine is available for it.
 
 ## v1.0.0 - Stable
 - [ ] Frozen after an HTTP/3 engine has used it end to end.

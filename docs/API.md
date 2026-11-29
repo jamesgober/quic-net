@@ -164,7 +164,7 @@ Feature `tls` (on by default): a QUIC connection, sans-IO, with its handshake th
 - Streams: `open_stream(bidi)`, `stream_write(id, data) -> usize`, `stream_finish(id)`, `stream_reset(id, code)`, `stream_read(id, out) -> usize` (0 when nothing is ready), `stream_is_finished(id)`, `stream_stop(id, code)`.
 - `close(now, code, reason)`, `is_established()`, `is_closed()`, `close_reason()`, `alpn()`, `peer_params()`, `rtt()`, `local_cid()`, `side()`.
 - Congestion: `congestion_window()`, `bytes_in_flight()`, `congestion_state() -> CongestionState` (`SlowStart`, `CongestionAvoidance`, `Recovery`). NewReno (RFC 9002 section 7) with pacing; `poll_timeout` includes the pacing timer.
-- `Config`: `params` (the transport parameters to send; the connection fills in the IDs and the reset token), `max_datagram`, `send_buffer`, `reset_key`, `pacing` (on by default), `key_update_interval` (`None`: at three quarters of the confidentiality limit). The default: 10 MiB of connection credit, 1 MiB per stream, 100 streams of each type, a 30-second idle timeout.
+- `Config`: `params` (the transport parameters to send; the connection fills in the IDs and the reset token), `max_datagram`, `send_buffer`, `reset_key`, `pacing` (on by default), `key_update_interval` (`None`: at three quarters of the confidentiality limit), `keep_alive` (`None`: no PINGs; behind a NAT, set it under the NAT's UDP timeout). The default: 10 MiB of connection credit, 1 MiB per stream, 100 streams of each type, a 30-second idle timeout.
 - `TlsRetry` computes the Retry integrity tag through tls-net, for `retry_tag` and `verify_retry`.
 
 ```rust
