@@ -31,6 +31,9 @@
 //! section 7), and it follows a client that changes address once the new
 //! address answers a path challenge (RFC 9000 section 9).
 //!
+//! With the `qpack` feature, the `qpack` module is HTTP/3's field compression
+//! (RFC 9204), sans-IO, for the HTTP/3 engine to build on.
+//!
 //! ## Read the frames of a packet
 //!
 //! ```
@@ -82,6 +85,9 @@ mod frame;
 mod packet;
 mod params;
 mod protect;
+#[cfg(feature = "qpack")]
+#[cfg_attr(docsrs, doc(cfg(feature = "qpack")))]
+pub mod qpack;
 mod ranges;
 mod recv;
 mod send;

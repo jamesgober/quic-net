@@ -48,11 +48,18 @@
 - [x] Tests for rebinding, migration, replay from another address, and a rebinding that returns; the `connection` fuzz target changes addresses.
 - Moved to 0.8, with the reason in PLAN D-029: initiating key updates and 0-RTT.
 
-## v0.8.0 - Key updates and 0-RTT
-- [ ] Key updates started by this endpoint (moved from 0.7, D-029).
-- [ ] 0-RTT (moved from 0.7, D-029).
+## v0.8.0 - QPACK (2026-11-29)
+- [x] QPACK (RFC 9204) as a sans-IO module behind the `qpack` feature: the decoder with the dynamic table, blocked streams, and the decoder stream; a static-only encoder (D-034 to D-039).
+- [x] RFC 9204 appendix B, split input, limits, errors, round trips; the `qpack` fuzz target.
+- Moved to 0.9, with the reason in PLAN D-034: initiating key updates, 0-RTT, the server's preferred address, and the stream calls for the h3 engine.
+- Not yet: an encoder that uses the dynamic table (D-036).
+
+## v0.9.0 - Key updates and 0-RTT
+- [ ] Key updates started by this endpoint (moved from 0.7, D-029, then 0.8, D-034).
+- [ ] 0-RTT (moved from 0.7, D-029, then 0.8, D-034).
 - [ ] The server's preferred address.
 - [ ] For the h3 engine (`H3.md` section 5): `Event::StreamWritable`, send order or urgency per stream, and reading stream data without copying (D-032).
+- [ ] QPACK: an encoder that uses the dynamic table within the peer's limits (D-036).
 
 ## v1.0.0 - Stable
 - [ ] Frozen after an HTTP/3 engine has used it end to end.

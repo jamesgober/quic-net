@@ -15,7 +15,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys    = "0.4"
-quic-net         = { path = ".." }
+quic-net         = { path = "..", features = ["qpack"] }
 # The test ciphers of `tests/support/ciphers.rs`, for the protection target.
 aes              = "0.8.4"
 aes-gcm          = "0.10.3"
@@ -83,6 +83,13 @@ bench = false
 [[bin]]
 name  = "connection"
 path  = "fuzz_targets/connection.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "qpack"
+path  = "fuzz_targets/qpack.rs"
 test  = false
 doc   = false
 bench = false
