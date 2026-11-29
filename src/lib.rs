@@ -100,8 +100,8 @@ pub use address::{Amplification, MAX_TOKEN_LEN, TokenCheck, Tokens};
 #[cfg(feature = "tls")]
 pub use cc::CongestionState;
 pub use cid::{
-    CidError, ConnectionId, LocalCids, MAX_CID_LEN, MIN_STATELESS_RESET, PeerCid, PeerCids,
-    ResetKey, ResetToken, is_stateless_reset,
+    CidError, ConnectionId, LocalCids, MAX_CID_LEN, MAX_STATELESS_RESET, MIN_STATELESS_RESET,
+    PeerCid, PeerCids, ResetKey, ResetToken, is_stateless_reset, write_stateless_reset,
 };
 #[cfg(feature = "tls")]
 pub use conn::{Close, Config, ConnectError, Connection, Event, MigrateError, StreamError};

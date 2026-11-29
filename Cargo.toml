@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "quic-net"
-version = "0.8.0"
+version = "0.9.0"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -92,6 +92,15 @@ chacha20poly1305 = "0.10.1"
 [[bench]]
 name = "codec"
 harness = false
+
+[[bench]]
+name = "connection"
+harness = false
+required-features = ["tls"]
+
+[[example]]
+name = "soak"
+required-features = ["tls"]
 
 
 # RELEASE PROFILE

@@ -13,6 +13,78 @@
 
 ---
 
+## [0.9.0] - 2026-11-29
+
+Key updates.
+
+### Added
+
+- Key updates started by this endpoint (RFC 9001 section 6): on its own
+  at three quarters of the AEAD's confidentiality limit, after
+  `Config::key_update_interval` packets when that is set, or on demand
+  with `Connection::update_keys(now)`. An update starts only once the
+  handshake is confirmed, the peer acknowledged a packet under the
+  current keys, and the previous keys are gone; `update_keys` returns
+  `false` otherwise.
+- The previous phase's key is kept for three probe timeouts, so a packet
+  reordered across an update still opens (section 6.5); the next phase's
+  keys are derived ahead, so trying them takes the same time whether or
+  not they were needed before (section 6.3).
+- `Connection::key_updates()`.
+- `Config::keep_alive`: a PING when nothing ack-eliciting was sent for
+  that long, so the peer's idle timer and a NAT mapping stay alive.
+- `write_stateless_reset(token, received, fill, out)` and
+  `MAX_STATELESS_RESET`: a stateless reset for a datagram this endpoint
+  has no connection for, always shorter than that datagram (so two
+  endpoints cannot reset each other in a loop) and 21 to 64 bytes long.
+- Tests: updates on demand from both sides and their refusals, 1.5 MB
+  echoed through 15 to 43 updates with and without loss, a packet from
+  the previous phase delivered after an update, stateless resets of 21
+  and 64 bytes, and keep-alive across four idle timeouts.
+- A simulated network (`tests/support/sim.rs`): many connections at once
+  over paths with delay, jitter, loss, duplication, and a bottleneck
+  queue, request and response streams with every byte checked, key
+  updates, and NAT rebinding, on a virtual clock. Two short runs are
+  tests (`tests/soak.rs`); `examples/soak.rs` runs it for as long as
+  asked and reports resident memory on Linux.
+- `benches/connection.rs`: a full handshake and a bulk transfer, both
+  sides in one thread.
+
+### Fixed
+
+- The AEAD confidentiality limit was counted but not enforced, and this
+  endpoint never updated its keys, so an AES-GCM connection would have
+  gone on sealing past 2^23 packets (about 10 GB of full-size packets)
+  under one key. It now updates before the limit, and stops sending if
+  it reaches the limit with no update possible.
+- A stateless reset too short for a header protection sample (21 bytes
+  against an 8-byte connection ID) was not recognised; it is now checked
+  when header protection cannot be removed.
+- A STREAM, RESET_STREAM, or STOP_SENDING frame for a stream already
+  finished and forgotten closed the connection with
+  `STREAM_STATE_ERROR`. A late retransmission or a duplicate does exactly
+  that, so any path that reorders or duplicates packets could end a
+  connection. Such frames are now ignored, as RFC 9000 asks.
+- After the client's address changed while the congestion window was
+  full, the path challenge waited behind the window, and its resend
+  timer stayed in the past, so a driver calling `poll_timeout` and
+  `handle_timeout` would spin. A path challenge now goes regardless of
+  the window, at most one per probe timeout, and its timer is reported
+  only while it is not already waiting to go.
+- On a path not yet validated, once the amplification limit left no room
+  for a packet, an ACK or probe that came due could not be sent and its
+  time stayed in the past, so a driver would spin until the client sent
+  again. `poll_timeout` no longer reports timers that only lead to
+  sending while the limit blocks every packet (RFC 9002 section
+  6.2.2.1).
+
+### Changed
+
+- 0-RTT, the server's preferred address, the stream calls for the HTTP/3
+  engine, and a QPACK encoder with the dynamic table move to 0.10.
+
+---
+
 ## [0.8.0] - 2026-11-29
 
 QPACK.
