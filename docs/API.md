@@ -1,6 +1,6 @@
 # quic-net - API Reference
 
-> Every public item of `quic-net` `0.7.0`: the wire layer, packet protection, streams, address validation, and the connection. The rustdoc on docs.rs has the full signatures.
+> Every public item of `quic-net` `0.8.0`: the wire layer, packet protection, streams, address validation, the connection, and QPACK. The rustdoc on docs.rs has the full signatures.
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
@@ -15,6 +15,7 @@
 - [Streams and flow control](#streams-and-flow-control): `StreamId`, `LocalStreams`, `RemoteStreams`, `RecvCredit`, `SendCredit`, `RecvStream`, `RecvState`, `SendStream`, `SendState`, `Chunk`, `CryptoRecv`, `MAX_FRAGMENTS`, `MAX_CRYPTO_BUFFER`
 - [Address validation](#address-validation): `Tokens`, `TokenCheck`, `MAX_TOKEN_LEN`, `Amplification`
 - [Connection](#connection) (feature `tls`): `Connection`, `Config`, `Event`, `Close`, `ConnectError`, `StreamError`, `MigrateError`, `CongestionState`, `TlsRetry`
+- [QPACK](#qpack) (feature `qpack`): `qpack::Decoder`, `qpack::Decoded`, `qpack::Encoder`, `qpack::Field`, `qpack::FieldList`, `qpack::QpackError`
 - [Errors](#errors): `DecodeError`, `TransportErrorCode`
 - [`VERSION`](#version)
 
@@ -175,6 +176,27 @@ while conn.poll_transmit(Instant::now(), &mut out) {
 ```
 
 Not yet: 0-RTT, the server's preferred address, initiating key updates (the peer's are followed).
+
+## QPACK
+
+Feature `qpack`: QPACK (RFC 9204), sans-IO. It sees bytes and stream numbers; the caller reads and writes the encoder and decoder streams.
+
+- `Decoder::new(max_capacity, max_blocked)`: the `SETTINGS_QPACK_MAX_TABLE_CAPACITY` and `SETTINGS_QPACK_BLOCKED_STREAMS` we advertised.
+  - `on_encoder_stream(bytes)`: the peer's encoder stream, split anywhere. A capacity above ours, an entry larger than the table, a reference to an entry that is gone, or a partial instruction longer than the table capacity plus 64 bytes is `QpackError::EncoderStream`.
+  - `decode(stream, block, &mut fields) -> Result<Decoded, QpackError>`: `Decoded::Done` with the fields in the list, or `Decoded::Blocked` when the section needs inserts not yet received. Keep the block and decode it again once `unblocked()` names the stream. One blocked stream more than `max_blocked` is `DecompressionFailed`; fields past the list's budget are `TooLarge`.
+  - `unblocked() -> Vec<u64>`, `cancel(stream)` for a stream reset while blocked, `instructions(&mut out)` for the decoder stream's bytes, `insert_count()`, `table_size()`.
+- `Encoder::new()`, `huffman(bool)`: the static table and literals only. `encode(&fields, &mut block)` appends a field section; `on_decoder_stream(bytes)` takes the peer's decoder stream, where only Stream Cancellations can be right.
+- `Field { name, value, sensitive }`, `Field::new(name, value)`, `Field::sensitive(name, value)` (never indexed), `size()`.
+- `FieldList::new(budget)`: `push(field) -> bool` (refused, adding nothing, past the budget), `iter()`, `get(name)`, `len()`, `is_empty()`, `size()`, `budget()`, `clear()`.
+- `QpackError`: `DecompressionFailed`, `EncoderStream`, `DecoderStream`, `TooLarge`; `code()` is the HTTP/3 error to close with (0x200 to 0x202), or `None` for `TooLarge`, which refuses only the request.
+
+```rust
+use quic_net::qpack::{Decoded, Decoder, FieldList};
+let mut d = Decoder::new(4096, 16);
+let mut fields = FieldList::new(16 * 1024);
+assert_eq!(d.decode(0, b"\x00\x00\x51\x0b/index.html", &mut fields)?, Decoded::Done);
+assert_eq!(fields.get(b":path"), Some(&b"/index.html"[..]));
+```
 
 ## Errors
 

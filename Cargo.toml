@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "quic-net"
-version = "0.7.0"
+version = "0.8.0"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -56,6 +56,9 @@ default = ["tls"]
 # and the Mozilla roots. Without it the crate is the sans-IO wire layer,
 # packet protection over key traits, streams, and address validation.
 tls = ["dep:tls-net", "dep:mod-rand"]
+# QPACK (RFC 9204), HTTP/3's field compression, sans-IO. It uses h2-net's
+# Huffman code (the same code HPACK uses).
+qpack = ["dep:h2-net"]
 
 
 # DEPENDENCIES
@@ -71,6 +74,8 @@ tls-net = { version = "0.11", default-features = false, features = ["quic", "rin
 # The operating system's random source, for path challenges and the
 # connection IDs a connection issues (crypt-io already brings it in).
 mod-rand = { version = "1.1", default-features = false, features = ["tier3"], optional = true }
+# The Huffman code QPACK string literals use (RFC 9204 section 4.1.2).
+h2-net = { version = "0.3", default-features = false, optional = true }
 
 
 # DEV DEPENDENCIES

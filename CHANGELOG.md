@@ -13,6 +13,42 @@
 
 ---
 
+## [0.8.0] - 2026-11-29
+
+QPACK.
+
+### Added
+
+- `qpack` (feature `qpack`): QPACK (RFC 9204), HTTP/3's field
+  compression, sans-IO. It sees bytes and stream numbers, never streams.
+- `qpack::Decoder`: the peer's encoder stream into a dynamic table of at
+  most the capacity we advertised (capacity, inserts with a static,
+  dynamic, or literal name, duplicates), split anywhere; field sections
+  decoded into a `FieldList` within its budget, every representation
+  including post-base indexes; sections that wait for inserts reported as
+  `Decoded::Blocked`, at most the number of blocked streams we allowed,
+  with `unblocked()` naming the streams to retry; `cancel(stream)`; and
+  the decoder stream's Section Acknowledgements, Stream Cancellations, and
+  Insert Count Increments from `instructions(&mut out)`.
+- `qpack::Encoder`: the static table and literals only, Huffman-coded
+  when shorter; a sensitive field is always a never-indexed literal.
+- `qpack::Field` (with the never-indexed bit as `sensitive`),
+  `qpack::FieldList` (one buffer, a budget checked before each field is
+  copied), and `qpack::QpackError` with `code()` for the HTTP/3 error to
+  close with.
+- Tests: RFC 9204 appendix B, byte for byte, including the decoder
+  stream's output; encoder-stream input split at every byte; blocked
+  streams and their limit; the error cases of each representation; the
+  budget against a small section that references a large entry many
+  times; round trips with and without Huffman. A `qpack` fuzz target.
+
+### Changed
+
+- Key updates started by this endpoint, 0-RTT, the server's preferred
+  address, and the stream calls for the HTTP/3 engine move to 0.9.
+
+---
+
 ## [0.7.0] - 2026-11-25
 
 Migration.
