@@ -1,9 +1,11 @@
 //! A client and a server connection handshaking through tls-net, with the
 //! input deciding what happens to every datagram: delivered, dropped,
 //! delivered twice, with one byte changed, or from another address of the
-//! client's (a NAT rebinding). Oracle: no panic, no
-//! datagram over 1,500 bytes, and a run with no changed bytes and at most
-//! four drops ends with both sides established.
+//! client's (a NAT rebinding). Once established, the client sends stream
+//! data for a while and the input starts key updates on either side.
+//! Oracle: no panic, no datagram over 1,500 bytes, and a run with no
+//! changed bytes and at most four drops ends with both sides established
+//! and neither closed.
 #![no_main]
 
 use std::sync::OnceLock;
@@ -100,8 +102,29 @@ fuzz_target!(|data: &[u8]| {
         }
     };
     let rebound = SocketAddr::new(CLIENT.ip(), 5001);
-    for _ in 0..200 {
+    let mut stream = None;
+    let mut extra = 0u32;
+    for _ in 0..300 {
         let mut moved = false;
+        if client.is_established() && server.is_established() && extra < 40 {
+            extra += 1;
+            if stream.is_none() {
+                stream = client.open_stream(true);
+            }
+            if let Some(id) = stream {
+                let _ = client.stream_write(id, &[0x42; 300]);
+            }
+            match input.next().unwrap_or(0xff) {
+                0..=15 => {
+                    client.update_keys(now);
+                }
+                16..=31 => {
+                    server.update_keys(now);
+                }
+                _ => {}
+            }
+            moved = true;
+        }
         for (from, mut d) in core::mem::take(&mut to_server) {
             server.handle_datagram(now, from, &mut d);
             moved = true;
@@ -126,7 +149,12 @@ fuzz_target!(|data: &[u8]| {
         }
         while client.poll_event().is_some() {}
         while server.poll_event().is_some() {}
-        if client.is_established() && server.is_established() && to_client.is_empty() && to_server.is_empty() {
+        if client.is_established()
+            && server.is_established()
+            && extra >= 40
+            && to_client.is_empty()
+            && to_server.is_empty()
+        {
             break;
         }
         if !moved {
@@ -146,5 +174,6 @@ fuzz_target!(|data: &[u8]| {
     }
     if !changed && drops <= 4 {
         assert!(client.is_established() && server.is_established(), "clean run did not finish");
+        assert!(!client.is_closed() && !server.is_closed(), "clean run closed");
     }
 });

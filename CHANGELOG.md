@@ -13,6 +13,51 @@
 
 ---
 
+## [0.9.0] - 2026-11-29
+
+Key updates.
+
+### Added
+
+- Key updates started by this endpoint (RFC 9001 section 6): on its own
+  at three quarters of the AEAD's confidentiality limit, after
+  `Config::key_update_interval` packets when that is set, or on demand
+  with `Connection::update_keys(now)`. An update starts only once the
+  handshake is confirmed, the peer acknowledged a packet under the
+  current keys, and the previous keys are gone; `update_keys` returns
+  `false` otherwise.
+- The previous phase's key is kept for three probe timeouts, so a packet
+  reordered across an update still opens (section 6.5); the next phase's
+  keys are derived ahead, so trying them takes the same time whether or
+  not they were needed before (section 6.3).
+- `Connection::key_updates()`.
+- `write_stateless_reset(token, received, fill, out)` and
+  `MAX_STATELESS_RESET`: a stateless reset for a datagram this endpoint
+  has no connection for, always shorter than that datagram (so two
+  endpoints cannot reset each other in a loop) and 21 to 64 bytes long.
+- Tests: updates on demand from both sides and their refusals, 1.5 MB
+  echoed through 15 to 43 updates with and without loss, a packet from
+  the previous phase delivered after an update, and stateless resets of
+  21 and 64 bytes.
+
+### Fixed
+
+- The AEAD confidentiality limit was counted but not enforced, and this
+  endpoint never updated its keys, so an AES-GCM connection would have
+  gone on sealing past 2^23 packets (about 10 GB of full-size packets)
+  under one key. It now updates before the limit, and stops sending if
+  it reaches the limit with no update possible.
+- A stateless reset too short for a header protection sample (21 bytes
+  against an 8-byte connection ID) was not recognised; it is now checked
+  when header protection cannot be removed.
+
+### Changed
+
+- 0-RTT, the server's preferred address, the stream calls for the HTTP/3
+  engine, and a QPACK encoder with the dynamic table move to 0.10.
+
+---
+
 ## [0.8.0] - 2026-11-29
 
 QPACK.

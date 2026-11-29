@@ -11,8 +11,8 @@ const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
 
 use quic_net::{
-    Close, Config, Connection, ConnectionId, Event, Header, Side, TlsRetry, TokenCheck, Tokens,
-    parse_packet, retry_tag, write_retry,
+    Close, Config, Connection, ConnectionId, Event, Header, ResetKey, Side, TlsRetry, TokenCheck,
+    Tokens, parse_packet, retry_tag, write_retry, write_stateless_reset,
 };
 use tls_net::{Alpn, KeySource, TlsClient, TlsServer, TrustAnchors};
 
@@ -52,6 +52,8 @@ struct Pair {
     to_server: Vec<Vec<u8>>,
     to_client: Vec<Vec<u8>>,
     sent: usize,
+    /// Time that passes each round, as a path's delay would.
+    tick: Duration,
 }
 
 fn first_initial(client: &mut Connection, now: Instant) -> Vec<u8> {
@@ -62,6 +64,10 @@ fn first_initial(client: &mut Connection, now: Instant) -> Vec<u8> {
 }
 
 fn server_for(server_tls: &TlsServer, d: &[u8], now: Instant) -> Connection {
+    server_with(server_tls, d, Config::default(), now)
+}
+
+fn server_with(server_tls: &TlsServer, d: &[u8], config: Config, now: Instant) -> Connection {
     let p = parse_packet(d, 8).unwrap();
     let Header::Long { dcid, scid, .. } = p.header else {
         panic!("{:?}", p.header);
@@ -69,7 +75,7 @@ fn server_for(server_tls: &TlsServer, d: &[u8], now: Instant) -> Connection {
     Connection::server(
         server_tls,
         CLIENT,
-        Config::default(),
+        config,
         cid(0x5e),
         dcid,
         scid,
@@ -87,19 +93,28 @@ impl Pair {
     }
 
     fn with(client_tls: &TlsClient, server_tls: &TlsServer) -> Pair {
+        Pair::configured(client_tls, server_tls, Config::default(), Config::default())
+    }
+
+    fn configured(
+        client_tls: &TlsClient,
+        server_tls: &TlsServer,
+        client_config: Config,
+        server_config: Config,
+    ) -> Pair {
         let now = Instant::now();
         let mut client = Connection::client(
             client_tls,
             "localhost",
             SERVER,
-            Config::default(),
+            client_config,
             cid(0xc1),
             cid(0xd1),
             now,
         )
         .unwrap();
         let first = first_initial(&mut client, now);
-        let server = server_for(server_tls, &first, now);
+        let server = server_with(server_tls, &first, server_config, now);
         Pair {
             client,
             server,
@@ -109,6 +124,7 @@ impl Pair {
             to_server: vec![first],
             to_client: Vec::new(),
             sent: 0,
+            tick: Duration::ZERO,
         }
     }
 
@@ -116,6 +132,7 @@ impl Pair {
     /// then runs timers; `keep` decides each datagram's fate.
     fn run(&mut self, rounds: usize, keep: &mut dyn FnMut(usize) -> bool) {
         for _ in 0..rounds {
+            self.now += self.tick;
             let mut moved = false;
             for d in core::mem::take(&mut self.to_server) {
                 let mut d = d;
@@ -205,7 +222,12 @@ fn test_a_resumed_session() {
 fn echo(p: &mut Pair, len: usize, keep: &mut dyn FnMut(usize) -> bool) {
     let payload: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
     p.run(200, keep);
-    assert!(p.client.is_established() && p.server.is_established());
+    assert!(
+        p.client.is_established() && p.server.is_established(),
+        "client {:?} server {:?}",
+        p.client.close_reason(),
+        p.server.close_reason()
+    );
     let id = p.client.open_stream(true).unwrap();
     let mut written = 0;
     let mut got_server = Vec::new();
@@ -214,7 +236,16 @@ fn echo(p: &mut Pair, len: usize, keep: &mut dyn FnMut(usize) -> bool) {
     let mut buf = vec![0u8; 4096];
     for _ in 0..20_000 {
         if written < payload.len() {
-            written += p.client.stream_write(id, &payload[written..]).unwrap();
+            written += p
+                .client
+                .stream_write(id, &payload[written..])
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{e:?}: client {:?} server {:?}",
+                        p.client.close_reason(),
+                        p.server.close_reason()
+                    )
+                });
             if written == payload.len() {
                 p.client.stream_finish(id).unwrap();
             }
@@ -228,7 +259,13 @@ fn echo(p: &mut Pair, len: usize, keep: &mut dyn FnMut(usize) -> bool) {
         }
         if let Some(sid) = server_id {
             loop {
-                let n = p.server.stream_read(sid, &mut buf).unwrap();
+                let n = p.server.stream_read(sid, &mut buf).unwrap_or_else(|e| {
+                    panic!(
+                        "{e:?}: client {:?} server {:?}",
+                        p.client.close_reason(),
+                        p.server.close_reason()
+                    )
+                });
                 if n == 0 {
                     break;
                 }
@@ -378,6 +415,7 @@ fn test_retry() {
         to_server: vec![second],
         to_client: Vec::new(),
         sent: 0,
+        tick: Duration::ZERO,
     };
     p.run(50, &mut |_| true);
     assert!(p.client.is_established() && p.server.is_established());
@@ -637,4 +675,152 @@ fn test_a_brief_rebinding_returns() {
     }
     let _ = sent;
     assert!(!p.server.is_closed());
+}
+
+/// Lets time pass, in half-second steps, until `side` may update its keys
+/// again (the previous key is kept for three probe timeouts), and updates.
+fn wait_to_update(p: &mut Pair, side: Side) -> bool {
+    for _ in 0..20 {
+        let c = match side {
+            Side::Client => &mut p.client,
+            Side::Server => &mut p.server,
+        };
+        if c.update_keys(p.now) {
+            return true;
+        }
+        p.now += Duration::from_millis(500);
+    }
+    false
+}
+
+#[test]
+fn test_key_update_on_demand() {
+    let mut p = Pair::new();
+    assert!(!p.client.update_keys(p.now), "not before the handshake");
+    echo(&mut p, 5_000, &mut |_| true);
+    assert!(p.client.update_keys(p.now));
+    assert!(
+        !p.client.update_keys(p.now),
+        "not before the peer acknowledges"
+    );
+    assert_eq!(p.client.key_updates(), 1);
+    echo(&mut p, 5_000, &mut |_| true);
+    p.run(50, &mut |_| true);
+    assert_eq!(p.server.key_updates(), 1, "the server followed");
+    assert!(
+        !p.client.update_keys(p.now),
+        "not while the previous key is kept"
+    );
+    assert!(wait_to_update(&mut p, Side::Client));
+    echo(&mut p, 5_000, &mut |_| true);
+    p.run(50, &mut |_| true);
+    assert_eq!(p.server.key_updates(), 2);
+    // The server may start one as well.
+    assert!(wait_to_update(&mut p, Side::Server));
+    echo(&mut p, 5_000, &mut |_| true);
+    assert_eq!(p.client.key_updates(), 3);
+    assert!(p.client.is_established() && p.server.is_established());
+}
+
+#[test]
+fn test_key_updates_under_load() {
+    let (client_tls, server_tls) = tls();
+    let config = Config {
+        key_update_interval: Some(64),
+        ..Config::default()
+    };
+    // No loss, then one datagram in five lost at random (seeded). Losing
+    // every fifth datagram exactly can fall into step with the exchange
+    // and lose every ACK, which no network does.
+    for lossy in [false, true] {
+        let mut p = Pair::configured(&client_tls, &server_tls, config.clone(), config.clone());
+        p.tick = Duration::from_millis(2);
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        echo(&mut p, 1_500_000, &mut |_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            !lossy || x % 5 != 0
+        });
+        assert!(p.client.key_updates() >= 10, "{}", p.client.key_updates());
+        assert!(p.server.key_updates() >= 10, "{}", p.server.key_updates());
+        assert!(p.client.is_established() && p.server.is_established());
+    }
+}
+
+#[test]
+fn test_a_packet_from_the_previous_phase_still_opens() {
+    let mut p = Pair::new();
+    echo(&mut p, 1_000, &mut |_| true);
+    // The server sends stream data; the datagram is held back.
+    let sid = p.server.open_stream(false).unwrap();
+    assert_eq!(p.server.stream_write(sid, &[7; 500]).unwrap(), 500);
+    let mut held = Vec::new();
+    let mut buf = Vec::new();
+    while p.server.poll_transmit(p.now, &mut buf).is_some() {
+        held.push(buf.clone());
+    }
+    assert!(!held.is_empty());
+    // The client updates its keys and the server follows.
+    assert!(p.client.update_keys(p.now));
+    let id = p.client.open_stream(true).unwrap();
+    p.client.stream_write(id, b"ping").unwrap();
+    while p.client.poll_transmit(p.now, &mut buf).is_some() {
+        p.server.handle_datagram(p.now, CLIENT, &mut buf.clone());
+    }
+    assert_eq!(p.server.key_updates(), 1);
+    while p.server.poll_transmit(p.now, &mut buf).is_some() {
+        p.client.handle_datagram(p.now, SERVER, &mut buf.clone());
+    }
+    // The held datagram arrives late, sealed under the old keys.
+    for mut d in held {
+        p.client.handle_datagram(p.now, SERVER, &mut d);
+    }
+    let mut got = vec![0u8; 1000];
+    assert_eq!(p.client.stream_read(sid, &mut got).unwrap(), 500);
+    assert_eq!(&got[..500], &[7; 500]);
+}
+
+#[test]
+fn test_stateless_resets_close_the_connection() {
+    let (client_tls, server_tls) = tls();
+    let key = std::sync::Arc::new(ResetKey::new([7; 32]));
+    let server_config = Config {
+        reset_key: Some(key.clone()),
+        ..Config::default()
+    };
+    // The shortest reset, too short to remove header protection from, and
+    // a long one.
+    for received in [22, 1200] {
+        let mut p = Pair::configured(
+            &client_tls,
+            &server_tls,
+            Config::default(),
+            server_config.clone(),
+        );
+        echo(&mut p, 1_000, &mut |_| true);
+        let mut reset = Vec::new();
+        assert!(write_stateless_reset(
+            &key.token(&cid(0x5e)),
+            received,
+            |b| b.fill(0x33),
+            &mut reset
+        ));
+        assert!(reset.len() < received);
+        // Random bytes with another token change nothing.
+        let mut other = Vec::new();
+        write_stateless_reset(
+            &ResetKey::new([8; 32]).token(&cid(0x5e)),
+            received,
+            |b| b.fill(0x33),
+            &mut other,
+        );
+        p.client.handle_datagram(p.now, SERVER, &mut other);
+        assert!(!p.client.is_closed());
+        p.client.handle_datagram(p.now, SERVER, &mut reset);
+        assert!(p.client.is_closed(), "{received}");
+        let close = p.client.close_reason().unwrap();
+        assert!(close.remote);
+        assert_eq!(close.reason, b"stateless reset");
+    }
 }

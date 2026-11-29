@@ -222,6 +222,60 @@ pub fn is_stateless_reset<'t>(
     found
 }
 
+/// The longest stateless reset [`write_stateless_reset`] writes.
+pub const MAX_STATELESS_RESET: usize = 64;
+
+/// Writes a stateless reset (RFC 9000 section 10.3) to `out`, in answer to
+/// a datagram of `received` bytes for a connection this endpoint has no
+/// state for: unpredictable bytes from `fill` that read as a short-header
+/// packet, ending with `token`.
+///
+/// It is always shorter than what it answers, so two endpoints that both
+/// lost their state cannot reset each other in a loop (section 10.3.3),
+/// and between 21 and [`MAX_STATELESS_RESET`] bytes, its length partly
+/// random, so it does not stand out by size. `false`, writing nothing,
+/// when `received` is 21 bytes or less.
+///
+/// The caller decides when to answer at all: an endpoint should limit how
+/// many resets it sends, since each one answers a datagram anyone can
+/// forge (it costs one `fill` and a 64-byte write; the token comes from
+/// [`ResetKey::token`]).
+///
+/// ```
+/// use quic_net::{ConnectionId, ResetKey, is_stateless_reset, write_stateless_reset};
+/// let key = ResetKey::new([7; 32]);
+/// let token = key.token(&ConnectionId::new(&[1; 8]).unwrap());
+/// let mut out = Vec::new();
+/// assert!(write_stateless_reset(&token, 1200, |b| b.fill(0x5a), &mut out));
+/// assert!(out.len() < 1200 && is_stateless_reset(&out, [&token]));
+/// assert!(!write_stateless_reset(&token, 21, |b| b.fill(0x5a), &mut Vec::new()));
+/// ```
+pub fn write_stateless_reset(
+    token: &ResetToken,
+    received: usize,
+    mut fill: impl FnMut(&mut [u8]),
+    out: &mut Vec<u8>,
+) -> bool {
+    let Some(most) = received.checked_sub(1) else {
+        return false;
+    };
+    if most < MIN_STATELESS_RESET {
+        return false;
+    }
+    let mut lead = [0u8; MAX_STATELESS_RESET - 16];
+    fill(&mut lead);
+    // A length from 43 (a short header with a 20-byte ID, a 4-byte packet
+    // number, and room to sample) up to the maximum, never longer than
+    // what it answers.
+    let span = MAX_STATELESS_RESET - 43 + 1;
+    let len = (43 + usize::from(lead[1]) % span).min(most);
+    // Form bit 0, fixed bit 1: a short header.
+    lead[0] = (lead[0] & 0x3f) | 0x40;
+    out.extend_from_slice(&lead[..len - 16]);
+    out.extend_from_slice(&token.0);
+    true
+}
+
 /// One connection ID the peer gave us.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerCid {
@@ -500,6 +554,35 @@ impl LocalCids {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_stateless_reset_is_shorter_than_what_it_answers() {
+        let token = ResetToken::new([3; 16]);
+        let mut seed = 0u8;
+        for received in [
+            0, 1, 20, 21, 22, 23, 30, 43, 44, 50, 64, 65, 100, 1200, 65_527,
+        ] {
+            for _ in 0..64 {
+                seed = seed.wrapping_add(37);
+                let mut out = vec![0xee];
+                let wrote = write_stateless_reset(&token, received, |b| b.fill(seed), &mut out);
+                assert_eq!(wrote, received > MIN_STATELESS_RESET, "{received}");
+                if !wrote {
+                    assert_eq!(out, [0xee]);
+                    continue;
+                }
+                let reset = &out[1..];
+                assert!(reset.len() < received, "{received}: {}", reset.len());
+                assert!(reset.len() >= MIN_STATELESS_RESET);
+                assert!(reset.len() <= MAX_STATELESS_RESET);
+                assert_eq!(reset[0] & 0xc0, 0x40, "a short header");
+                assert!(is_stateless_reset(reset, [&token]));
+                if received > MAX_STATELESS_RESET {
+                    assert!(reset.len() >= 43);
+                }
+            }
+        }
+    }
 
     fn cid(b: u8) -> ConnectionId {
         ConnectionId::new(&[b; 8]).unwrap()

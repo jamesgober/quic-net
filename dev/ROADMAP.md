@@ -54,12 +54,19 @@
 - Moved to 0.9, with the reason in PLAN D-034: initiating key updates, 0-RTT, the server's preferred address, and the stream calls for the h3 engine.
 - Not yet: an encoder that uses the dynamic table (D-036).
 
-## v0.9.0 - Key updates and 0-RTT
-- [ ] Key updates started by this endpoint (moved from 0.7, D-029, then 0.8, D-034).
-- [ ] 0-RTT (moved from 0.7, D-029, then 0.8, D-034).
+## v0.9.0 - Key updates (2026-11-29)
+- [x] Key updates started by this endpoint, before the AEAD's confidentiality limit, on an interval, or on demand; the previous key kept for reordered packets; the next keys derived ahead (D-040 to D-043).
+- [x] The confidentiality limit enforced: it was counted but not acted on since 0.5 (D-040).
+- [x] `write_stateless_reset`; short stateless resets recognised (D-044).
+- [x] Tests: updates both ways, updates under load with loss, a packet from the previous phase, resets of 21 and 64 bytes.
+- Moved to 0.10, with the reason in PLAN D-040: 0-RTT, the server's preferred address, the h3 stream calls, and the dynamic QPACK encoder.
+
+## v0.10.0 - 0-RTT
+- [ ] 0-RTT (moved from 0.7, D-029, then 0.8, D-034, then 0.9, D-040).
 - [ ] The server's preferred address.
 - [ ] For the h3 engine (`H3.md` section 5): `Event::StreamWritable`, send order or urgency per stream, and reading stream data without copying (D-032).
 - [ ] QPACK: an encoder that uses the dynamic table within the peer's limits (D-036).
+- [ ] A soak and benchmark harness: many connections over a simulated network with delay, loss, and reordering, run for hours, with throughput and per-packet cost measured.
 
 ## v1.0.0 - Stable
 - [ ] Frozen after an HTTP/3 engine has used it end to end.

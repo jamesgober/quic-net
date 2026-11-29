@@ -11,16 +11,15 @@
 //!
 //! Congestion control is NewReno with pacing (RFC 9002 section 7).
 //!
-//! Not in this version (PLAN section 3e): 0-RTT, connection migration,
-//! issuing more connection IDs, and initiating key updates (the peer's are
-//! followed).
+//! Not in this version (PLAN section 3e): 0-RTT and the server's preferred
+//! address.
 
 use core::fmt;
 use core::net::SocketAddr;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use tls_net::quic::{DirectionalKeys, KeyChange, PacketKeySet, QuicSession, Secrets};
+use tls_net::quic::{DirectionalKeys, KeyChange, PacketKey, PacketKeySet, QuicSession, Secrets};
 use tls_net::{TlsClient, TlsServer};
 
 use crate::address::Amplification;
@@ -76,6 +75,12 @@ pub struct Config {
     /// Whether to pace packets over the round trip (RFC 9002 section 7.7).
     /// On by default; off sends each window as fast as the socket takes it.
     pub pacing: bool,
+    /// Packets sealed under one 1-RTT key before this endpoint updates the
+    /// keys. `None` (the default) updates at three quarters of the AEAD's
+    /// confidentiality limit (RFC 9001 section 6.6: 2^23 packets for
+    /// AES-GCM). A smaller number rotates keys more often, at the cost of
+    /// one key derivation per update.
+    pub key_update_interval: Option<u64>,
 }
 
 impl Default for Config {
@@ -98,6 +103,7 @@ impl Default for Config {
             send_buffer: 1 << 20,
             reset_key: None,
             pacing: true,
+            key_update_interval: None,
         }
     }
 }
@@ -337,11 +343,49 @@ struct StreamState {
     recv: Option<RecvStream>,
 }
 
-/// The 1-RTT key phase state.
+/// The 1-RTT key phase state (RFC 9001 section 6).
 struct Phase {
     bit: bool,
     secrets: Secrets,
-    next: Option<PacketKeySet>,
+    /// The next phase's keys, derived as soon as the current phase starts,
+    /// so a packet that tries them costs the same whether or not they were
+    /// tried before (RFC 9001 section 6.3).
+    next: PacketKeySet,
+    /// The previous phase's key for the peer's packets, kept for reordered
+    /// ones, and when it goes: three probe timeouts after the first packet
+    /// of the current phase arrived (`None` until then).
+    prev: Option<(PacketKey, Option<Instant>)>,
+    /// The lowest packet number received in the current phase.
+    recv_first: Option<u64>,
+    /// The first packet number sent in the current phase.
+    sent_first: u64,
+    /// The peer acknowledged a packet of the current phase.
+    acked: bool,
+    /// Key updates so far, started by either side.
+    updates: u64,
+}
+
+impl Phase {
+    fn new(mut secrets: Secrets) -> Phase {
+        let next = secrets.next_packet_keys();
+        Phase {
+            bit: false,
+            secrets,
+            next,
+            prev: None,
+            recv_first: None,
+            sent_first: 0,
+            acked: false,
+            updates: 0,
+        }
+    }
+
+    /// Whether the previous phase's key is gone, or going at `now`.
+    fn prev_gone(&self, now: Instant) -> bool {
+        self.prev
+            .as_ref()
+            .is_none_or(|(_, until)| until.is_some_and(|t| now >= t))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,6 +458,8 @@ pub struct Connection {
     write_level: Level,
     phase: Option<Phase>,
     usage: Option<AeadUsage>,
+    /// Packets sealed under one 1-RTT key before this endpoint updates it.
+    update_after: u64,
     /// Our source connection ID.
     local_cid: ConnectionId,
     /// The destination ID we send to.
@@ -501,6 +547,17 @@ impl fmt::Debug for Connection {
             .field("local_cid", &self.local_cid)
             .field("remote_cid", &self.remote_cid)
             .finish_non_exhaustive()
+    }
+}
+
+/// An opened payload, or the connection error it carries; `None` when it
+/// does not authenticate.
+fn opened(
+    r: Result<core::ops::Range<usize>, crate::protect::ProtectError>,
+) -> Option<Result<core::ops::Range<usize>, TransportErrorCode>> {
+    match r {
+        Ok(r) => Some(Ok(r)),
+        Err(e) => e.code().map(Err),
     }
 }
 
@@ -684,6 +741,7 @@ impl Connection {
             write_level: Level::Initial,
             phase: None,
             usage: None,
+            update_after: u64::MAX,
             local_cid,
             remote_cid,
             original_dcid,
@@ -838,12 +896,13 @@ impl Connection {
                     let limits = crate::protect::PacketKey::limits(&keys.local.packet);
                     install(&mut self.spaces[2], keys);
                     self.write_level = Level::Data;
-                    self.phase = Some(Phase {
-                        bit: false,
-                        secrets: next,
-                        next: None,
-                    });
+                    self.phase = Some(Phase::new(next));
                     self.usage = Some(AeadUsage::new(limits));
+                    let at_limit = limits.confidentiality / 4 * 3;
+                    self.update_after = self
+                        .config
+                        .key_update_interval
+                        .map_or(at_limit, |n| n.clamp(1, at_limit));
                 }
             }
         }
@@ -1078,10 +1137,16 @@ impl Connection {
                 .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
             match remove_header_protection(packet, pn_offset, largest, &keys.header) {
                 Ok(u) => u,
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    // A stateless reset can be too short to sample.
+                    if level == Level::Data {
+                        self.check_reset(packet);
+                    }
+                    return Ok(());
+                }
             }
         };
-        let range = match self.open(level, packet, &unprotected) {
+        let range = match self.open(now, level, packet, &unprotected) {
             Some(Ok(r)) => r,
             Some(Err(code)) => return Err(code),
             None => {
@@ -1151,44 +1216,144 @@ impl Connection {
         Ok(())
     }
 
-    /// Opens a packet's payload. For 1-RTT, follows the peer's key phase.
-    /// `None` when it does not authenticate.
+    /// Opens a packet's payload. For 1-RTT, follows the peer's key phase
+    /// and keeps the previous phase's key for reordered packets. `None`
+    /// when it does not authenticate.
     fn open(
         &mut self,
+        now: Instant,
         level: Level,
         packet: &mut [u8],
         u: &crate::protect::Unprotected,
     ) -> Option<Result<core::ops::Range<usize>, TransportErrorCode>> {
         let li = level as usize;
-        if level == Level::Data {
-            let phase = self.phase.as_mut()?;
-            if u.key_phase != phase.bit {
-                // The peer moved to the next keys (RFC 9001 section 6.2).
-                if phase.next.is_none() {
-                    phase.next = Some(phase.secrets.next_packet_keys());
-                }
-                let next = phase.next.as_ref()?;
-                let r = open_payload(packet, u, &next.remote).ok()?;
-                let next = phase.next.take()?;
-                phase.bit = u.key_phase;
-                let s = &mut self.spaces[li];
-                if let Some(k) = s.local.as_mut() {
-                    k.packet = next.local;
-                }
-                if let Some(k) = s.remote.as_mut() {
-                    k.packet = next.remote;
-                }
-                if let Some(usage) = self.usage.as_mut() {
-                    usage.key_updated();
-                }
-                return Some(Ok(r));
+        if level != Level::Data {
+            let keys = self.spaces[li].remote.as_ref()?;
+            return opened(open_payload(packet, u, &keys.packet));
+        }
+        let pto3 = self.rtt.pto() * 3;
+        let phase = self.phase.as_mut()?;
+        if phase.prev_gone(now) {
+            phase.prev = None;
+        }
+        if u.key_phase != phase.bit {
+            // Older than the current phase: the previous key (RFC 9001
+            // section 6.5).
+            if phase.prev.is_some() && phase.recv_first.is_none_or(|f| u.pn < f) {
+                let (key, _) = phase.prev.as_ref()?;
+                return opened(open_payload(packet, u, key));
             }
+            // The peer moved to the next keys (RFC 9001 section 6.2); they
+            // count only if the packet authenticates under them.
+            let r = opened(open_payload(packet, u, &phase.next.remote))?;
+            if r.is_ok() {
+                self.rotate(now, Some(u.pn));
+            }
+            return Some(r);
         }
         let keys = self.spaces[li].remote.as_ref()?;
-        match open_payload(packet, u, &keys.packet) {
-            Ok(r) => Some(Ok(r)),
-            Err(e) => e.code().map(Err),
+        let r = opened(open_payload(packet, u, &keys.packet))?;
+        if r.is_ok() {
+            match phase.recv_first {
+                None => {
+                    // The peer answered our update: the previous key's
+                    // time starts.
+                    phase.recv_first = Some(u.pn);
+                    if let Some((_, until @ None)) = phase.prev.as_mut() {
+                        *until = Some(now + pto3);
+                    }
+                }
+                Some(f) if u.pn < f => phase.recv_first = Some(u.pn),
+                Some(_) => {}
+            }
         }
+        Some(r)
+    }
+
+    /// Moves to the next 1-RTT keys. `peer` is the packet number of the
+    /// peer's first packet in the new phase when the peer started it.
+    fn rotate(&mut self, now: Instant, peer: Option<u64>) {
+        let pto3 = self.rtt.pto() * 3;
+        let sent_first = self.spaces[Level::Data as usize].next_pn;
+        let Some(phase) = self.phase.as_mut() else {
+            return;
+        };
+        let PacketKeySet { local, remote } =
+            core::mem::replace(&mut phase.next, phase.secrets.next_packet_keys());
+        let s = &mut self.spaces[Level::Data as usize];
+        let mut old = None;
+        if let Some(k) = s.remote.as_mut() {
+            old = Some(core::mem::replace(&mut k.packet, remote));
+        }
+        if let Some(k) = s.local.as_mut() {
+            k.packet = local;
+        }
+        phase.bit = !phase.bit;
+        phase.prev = old.map(|k| (k, peer.map(|_| now + pto3)));
+        phase.recv_first = peer;
+        phase.sent_first = sent_first;
+        phase.acked = false;
+        phase.updates += 1;
+        if let Some(usage) = self.usage.as_mut() {
+            usage.key_updated();
+        }
+    }
+
+    /// Whether this endpoint may start a key update now (RFC 9001 section
+    /// 6.1): the handshake is confirmed, the peer acknowledged a packet
+    /// under the current keys, and the previous keys are gone.
+    fn may_update_keys(&self, now: Instant) -> bool {
+        self.confirmed
+            && self.state == State::Established
+            && self
+                .phase
+                .as_ref()
+                .is_some_and(|p| p.acked && p.prev_gone(now))
+    }
+
+    /// Starts a key update (RFC 9001 section 6). The connection also
+    /// updates on its own before the AEAD's confidentiality limit, or after
+    /// [`Config::key_update_interval`] packets.
+    ///
+    /// `false`, changing nothing, when an update is not allowed now: before
+    /// the handshake is confirmed, before the peer acknowledged a packet
+    /// under the current keys, or while the previous keys are still kept
+    /// for reordered packets (three probe timeouts).
+    pub fn update_keys(&mut self, now: Instant) -> bool {
+        if !self.may_update_keys(now) {
+            return false;
+        }
+        self.rotate(now, None);
+        true
+    }
+
+    /// Key updates so far, started by either side.
+    #[must_use]
+    pub fn key_updates(&self) -> u64 {
+        self.phase.as_ref().map_or(0, |p| p.updates)
+    }
+
+    /// Whether the 1-RTT key may seal another packet, updating the keys
+    /// first when that is due. At the AEAD's confidentiality limit with no
+    /// update possible, the connection stops without sending anything
+    /// more (RFC 9001 section 6.6).
+    fn ready_to_seal(&mut self, now: Instant) -> bool {
+        let Some(count) = self.usage.as_ref().map(AeadUsage::sealed_count) else {
+            return true;
+        };
+        if count >= self.update_after && self.may_update_keys(now) {
+            self.rotate(now, None);
+        }
+        if self.usage.as_ref().is_some_and(|u| !u.may_seal()) {
+            self.enter_closed(Close {
+                code: TransportErrorCode::AEAD_LIMIT_REACHED.0,
+                application: false,
+                reason: b"AEAD confidentiality limit".to_vec(),
+                remote: false,
+            });
+            return false;
+        }
+        true
     }
 
     fn handle_retry(&mut self, packet: &[u8], scid: ConnectionId, token: Vec<u8>) {
@@ -1599,6 +1764,13 @@ impl Connection {
         }
         if acked.is_empty() {
             return Ok(());
+        }
+        if level == Level::Data {
+            if let Some(phase) = self.phase.as_mut() {
+                if acked.iter().any(|(pn, _)| *pn >= phase.sent_first) {
+                    phase.acked = true;
+                }
+            }
         }
         let s = &mut self.spaces[li];
         s.largest_acked = Some(s.largest_acked.map_or(ack.largest, |l| l.max(ack.largest)));
@@ -2186,6 +2358,9 @@ impl Connection {
         room: usize,
         min_len: usize,
     ) -> bool {
+        if level == Level::Data && !self.ready_to_seal(now) {
+            return false;
+        }
         let li = level as usize;
         let pn = self.spaces[li].next_pn;
         let pn_len = packet_number_len(pn, self.spaces[li].largest_acked);

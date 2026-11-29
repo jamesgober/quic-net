@@ -1,6 +1,6 @@
 # quic-net - API Reference
 
-> Every public item of `quic-net` `0.8.0`: the wire layer, packet protection, streams, address validation, the connection, and QPACK. The rustdoc on docs.rs has the full signatures.
+> Every public item of `quic-net` `0.9.0`: the wire layer, packet protection, streams, address validation, the connection, and QPACK. The rustdoc on docs.rs has the full signatures.
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
@@ -73,7 +73,7 @@ assert_eq!(ack.ranges().collect::<Vec<_>>(), vec![10..=20, 0..=5]);
 
 `ConnectionId::new(&[u8])` (0 to 20 bytes). `PeerCids::new(initial, our_limit)` keeps the peer's IDs: `on_new_connection_id(sequence, retire_prior_to, cid, token) -> Result<Vec<u64>, TransportErrorCode>` returns the sequence numbers to retire. `LocalCids::new(initial)` keeps ours: `issue(cid, &key)` (within the peer's limit), `on_retire(sequence, packet_dcid)`.
 
-`ResetKey::new([u8; 32]).token(&cid)` derives a stateless reset token; `is_stateless_reset(datagram, tokens)` checks a datagram's last 16 bytes against every token in constant time.
+`ResetKey::new([u8; 32]).token(&cid)` derives a stateless reset token; `is_stateless_reset(datagram, tokens)` checks a datagram's last 16 bytes against every token in constant time. `write_stateless_reset(token, received, fill, out) -> bool` writes a reset in answer to a datagram of `received` bytes that has no connection: always shorter than it, 21 to `MAX_STATELESS_RESET` (64) bytes, `fill` supplying the random bytes; `false` when `received` is 21 or less. Limit how many you send: anyone can forge the datagrams that trigger them.
 
 ## Packet protection
 
@@ -164,7 +164,7 @@ Feature `tls` (on by default): a QUIC connection, sans-IO, with its handshake th
 - Streams: `open_stream(bidi)`, `stream_write(id, data) -> usize`, `stream_finish(id)`, `stream_reset(id, code)`, `stream_read(id, out) -> usize` (0 when nothing is ready), `stream_is_finished(id)`, `stream_stop(id, code)`.
 - `close(now, code, reason)`, `is_established()`, `is_closed()`, `close_reason()`, `alpn()`, `peer_params()`, `rtt()`, `local_cid()`, `side()`.
 - Congestion: `congestion_window()`, `bytes_in_flight()`, `congestion_state() -> CongestionState` (`SlowStart`, `CongestionAvoidance`, `Recovery`). NewReno (RFC 9002 section 7) with pacing; `poll_timeout` includes the pacing timer.
-- `Config`: `params` (the transport parameters to send; the connection fills in the IDs and the reset token), `max_datagram`, `send_buffer`, `reset_key`, `pacing` (on by default). The default: 10 MiB of connection credit, 1 MiB per stream, 100 streams of each type, a 30-second idle timeout.
+- `Config`: `params` (the transport parameters to send; the connection fills in the IDs and the reset token), `max_datagram`, `send_buffer`, `reset_key`, `pacing` (on by default), `key_update_interval` (`None`: at three quarters of the confidentiality limit). The default: 10 MiB of connection credit, 1 MiB per stream, 100 streams of each type, a 30-second idle timeout.
 - `TlsRetry` computes the Retry integrity tag through tls-net, for `retry_tag` and `verify_retry`.
 
 ```rust
@@ -175,7 +175,9 @@ while conn.poll_transmit(Instant::now(), &mut out) {
 }
 ```
 
-Not yet: 0-RTT, the server's preferred address, initiating key updates (the peer's are followed).
+- Key updates (RFC 9001 section 6): the connection updates its keys before the AEAD's confidentiality limit, or after `Config::key_update_interval` packets; `update_keys(now) -> bool` starts one now (`false` before the handshake is confirmed, before the peer acknowledged the current keys, or while the previous key is kept for reordered packets); `key_updates()` counts updates by either side.
+
+Not yet: 0-RTT, the server's preferred address.
 
 ## QPACK
 
